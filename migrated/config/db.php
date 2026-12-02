@@ -75,6 +75,10 @@ function db_connect(): PDO
         PDO::MYSQL_ATTR_USE_BUFFERED_QUERY => true,
         // Block stacked queries ("...; DROP TABLE") via legacy concatenated SQL.
         PDO::MYSQL_ATTR_MULTI_STATEMENTS => false,
+        // Fail fast (default is 60s). Without it a slow server outlasts
+        // max_execution_time, PHP aborts inside the catch below, and the
+        // uncaught PDOException trace (DSN host + DB user) lands in the log.
+        PDO::ATTR_TIMEOUT                => 5,
     ];
 
     try {
