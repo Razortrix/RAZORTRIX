@@ -1,11 +1,18 @@
 <?php
 /**
- * MedCare CRM - Legacy Configuration (PHP 5.6)
- * Warning: Legacy error suppression hides notices and deprecation warnings.
+ * MedCare CRM - Configuration
+ *
+ * Errors are LOGGED, never shown in the page: display_errors = 1 could print
+ * file paths, SQL details or a stack trace with the database host and user to
+ * any visitor. Notices and deprecations are no longer suppressed, so PHP 8
+ * migration problems show up in the error log (the server's error_log setting
+ * decides where that is).
  */
 
-error_reporting(E_ALL ^ E_NOTICE ^ E_DEPRECATED);
-ini_set('display_errors', '1');
+error_reporting(E_ALL);
+ini_set('display_errors', '0');
+ini_set('display_startup_errors', '0');
+ini_set('log_errors', '1');
 date_default_timezone_set('Asia/Singapore');
 
 define('APP_NAME', 'MedCare CRM');
