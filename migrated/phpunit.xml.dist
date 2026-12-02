@@ -15,10 +15,12 @@
             <file>tests/CsrfTokenTest.php</file>
             <file>tests/LogRedactionTest.php</file>
             <file>tests/PatientCreateValidationTest.php</file>
+            <file>tests/ConnectionFactoryTest.php</file>
         </testsuite>
         <!-- Needs the target DB (DB_NAME_MIGRATED / TEST_DB_NAME); every test rolls back. -->
         <testsuite name="integration">
             <file>tests/PatientSearchRegressionTest.php</file>
+            <file>tests/ConnectionFactoryIntegrationTest.php</file>
         </testsuite>
     </testsuites>
 </phpunit>

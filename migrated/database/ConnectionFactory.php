@@ -231,15 +231,33 @@ final class ConnectionFactory
      */
     private static function parseEnvValue(string $raw): string
     {
-        $len = strlen($raw);
-        if ($len >= 2) {
-            $quote = $raw[0];
-            if (($quote === '"' || $quote === "'") && ($end = strpos($raw, $quote, 1)) !== false) {
-                $value = substr($raw, 1, $end - 1);
-                return $quote === '"'
-                    ? str_replace(['\\n', '\\"', '\\\\'], ["\n", '"', '\\'], $value)
-                    : $value;
+        $quote = $raw[0] ?? '';
+
+        if ($quote === "'") {
+            $end = strpos($raw, "'", 1);
+            if ($end !== false) {
+                return substr($raw, 1, $end - 1);
             }
+        } elseif ($quote === '"') {
+            // Find the closing quote, skipping backslash escapes (\" \\ \n).
+            $value = '';
+            for ($i = 1, $len = strlen($raw); $i < $len; $i++) {
+                $char = $raw[$i];
+                if ($char === '"') {
+                    return $value;
+                }
+                if ($char === '\\' && $i + 1 < $len) {
+                    $next   = $raw[++$i];
+                    $value .= match ($next) {
+                        'n'     => "\n",
+                        '"', '\\' => $next,
+                        default => '\\' . $next,
+                    };
+                    continue;
+                }
+                $value .= $char;
+            }
+            // No closing quote: fall through and treat the value as unquoted.
         }
 
         $hash = strpos($raw, ' #');
