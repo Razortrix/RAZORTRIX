@@ -1,0 +1,14 @@
+.env
+**/.env
+
+# Composer / PHPUnit
+migrated/vendor/
+migrated/.phpunit.cache/
+
+# Runtime logs (may contain patient / payment data)
+migrated/logs/*.log
+
+# Database credentials
+migrated/database/dbs.md
+migrated/database/trainees_credentials.csv
+migrated/database/provision_20_users_and_dbs.sql
