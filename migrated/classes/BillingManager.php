@@ -5,7 +5,7 @@ declare(strict_types=1);
 /**
  * BillingManager (migrated to PHP 8.3 / PDO).
  *
- * PHP 5.6 -> 8.3 changes (compatibility only; business rules are unchanged):
+ * PHP 5.6 -> 8.3 changes (compatibility only):
  *  - PHP 4-style constructor BillingManager() -> __construct() (old style removed in PHP 8.0).
  *  - `var $tenant_id` -> typed, private readonly int $tenantId.
  *  - create_function() (removed in PHP 8.0) -> static closure using <=>.
@@ -16,6 +16,11 @@ declare(strict_types=1);
  *
  * Tenant isolation: listInvoices() joins patients on the invoice's tenant_id too,
  * so a cross-tenant patient_id can never show another clinic's patient name.
+ *
+ * Ticket MED-103 (recordPayment()): one transaction with the invoice row locked,
+ * amount validation (> 0, <= outstanding balance), and no card data in logs.
+ * NOT changed: calculate_invoice_total() still applies GST before insurance;
+ * that is waiting for Finance to confirm the rule.
  */
 
 require_once __DIR__ . '/../config/db.php';
@@ -23,6 +28,12 @@ require_once __DIR__ . '/../includes/helpers.php';
 
 class BillingManager
 {
+    /** payments.payment_method is VARCHAR(32). */
+    private const int PAYMENT_METHOD_MAX_LENGTH = 32;
+
+    /** Largest value a DECIMAL(10,2) money column can hold. */
+    private const float MAX_AMOUNT = 99999999.99;
+
     private readonly int $tenantId;
 
     /**
@@ -69,10 +80,20 @@ class BillingManager
     }
 
     /**
-     * Record a patient payment against an invoice.
+     * Record a patient payment against an invoice (ticket MED-103).
      *
-     * Still has the MED-103 issues (fixed separately): no transaction, no amount
-     * validation, and card_input is passed to the logger.
+     * - The invoice row is locked (SELECT ... FOR UPDATE) and the invoice update
+     *   plus the payment insert run in ONE transaction: either both are saved or
+     *   neither is, so a deadlock can no longer leave an orphaned payment.
+     * - The amount must be > 0, have at most 2 decimals, and not exceed the
+     *   outstanding balance (total_due - amount_paid). Void invoices are rejected.
+     *   The balance is checked after the lock, so two concurrent payments cannot
+     *   both pass the check and overpay the invoice.
+     * - Money is compared in integer cents, never as floats.
+     * - The card number is never stored or logged (PCI DSS). $cardNumber is kept
+     *   in the signature only so existing callers do not break.
+     *
+     * Validation and database errors return ['error' => ...] like the legacy code.
      *
      * @return array{error:string}|array{reference_no:string, new_paid:float, status:string}
      */
@@ -81,52 +102,121 @@ class BillingManager
         float $amount,
         string $paymentMethod,
         int $recordedBy,
-        string $cardNumber = ''
+        #[\SensitiveParameter] string $cardNumber = ''
     ): array {
-        $invoice = db_fetch_one(db_query(
-            'SELECT * FROM invoices WHERE id = ? AND tenant_id = ? LIMIT 1',
-            [$invoiceId, $this->tenantId]
-        ));
-        if ($invoice === null) {
-            return ['error' => 'Invoice not found'];
+        unset($cardNumber); // Never stored, never logged.
+
+        $paymentMethod = trim($paymentMethod);
+        $amountCents   = self::toCents($amount);
+
+        if ($amountCents === null || $amountCents <= 0) {
+            return ['error' => 'Payment amount must be greater than zero, with at most 2 decimal places.'];
+        }
+        // 1..32 characters of valid UTF-8 (PCRE, so ext-mbstring is not needed).
+        if (preg_match('/^.{1,' . self::PAYMENT_METHOD_MAX_LENGTH . '}$/su', $paymentMethod) !== 1) {
+            return ['error' => 'Payment method is required (at most ' . self::PAYMENT_METHOD_MAX_LENGTH . ' characters).'];
         }
 
-        $ref = 'PAY-' . date('YmdHis') . '-' . random_int(100, 999);
+        $paymentId = 0;
 
-        // Step 1: Insert payment (no transaction yet: MED-103).
-        $ok = db_query(
-            'INSERT INTO payments (tenant_id, invoice_id, amount, payment_method, reference_no, recorded_by) '
-            . 'VALUES (?, ?, ?, ?, ?, ?)',
-            [$this->tenantId, $invoiceId, $amount, $paymentMethod, $ref, $recordedBy]
-        );
-        if ($ok === false) {
-            return ['error' => 'Failed to insert payment'];
+        try {
+            $result = db_transaction(function () use ($invoiceId, $amountCents, $paymentMethod, $recordedBy, &$paymentId): array {
+                $invoice = db_fetch_one(db_query(
+                    'SELECT id, total_due, amount_paid, status FROM invoices '
+                    . 'WHERE id = ? AND tenant_id = ? LIMIT 1 FOR UPDATE',
+                    [$invoiceId, $this->tenantId]
+                ));
+                if ($invoice === null) {
+                    return ['error' => 'Invoice not found'];
+                }
+                if ($invoice['status'] === 'void') {
+                    return ['error' => 'Cannot record a payment on a void invoice.'];
+                }
+
+                $totalCents   = (int) self::toCents((float) $invoice['total_due']);
+                $paidCents    = (int) self::toCents((float) $invoice['amount_paid']);
+                $balanceCents = $totalCents - $paidCents;
+
+                if ($amountCents > $balanceCents) {
+                    return ['error' => sprintf(
+                        'Payment exceeds the outstanding balance of %s.',
+                        self::formatCents(max(0, $balanceCents))
+                    )];
+                }
+
+                $newPaidCents = $paidCents + $amountCents;
+                $newStatus    = $newPaidCents >= $totalCents ? 'paid' : 'partial';
+                $ref          = 'PAY-' . date('YmdHis') . '-' . random_int(100, 999);
+
+                $updated = db_query(
+                    'UPDATE invoices SET amount_paid = ?, status = ?, '
+                    . 'paid_at = ' . ($newStatus === 'paid' ? 'NOW()' : 'NULL') . ' '
+                    . 'WHERE id = ? AND tenant_id = ?',
+                    [self::formatCents($newPaidCents), $newStatus, $invoiceId, $this->tenantId]
+                );
+                if ($updated === false || $updated->rowCount() !== 1) {
+                    throw new RuntimeException('Invoice update failed.');
+                }
+
+                $inserted = db_query(
+                    'INSERT INTO payments (tenant_id, invoice_id, amount, payment_method, reference_no, recorded_by) '
+                    . 'VALUES (?, ?, ?, ?, ?, ?)',
+                    [$this->tenantId, $invoiceId, self::formatCents($amountCents), $paymentMethod, $ref, $recordedBy]
+                );
+                if ($inserted === false) {
+                    throw new RuntimeException('Payment insert failed.');
+                }
+                $paymentId = db_last_insert_id();
+
+                return [
+                    'reference_no' => $ref,
+                    'new_paid'     => $newPaidCents / 100.0,
+                    'status'       => $newStatus,
+                ];
+            });
+        } catch (Throwable $e) {
+            // Rolled back by db_transaction(): nothing was saved. Ids only in the log.
+            log_crm_event('error', 'Payment failed and was rolled back', [
+                'tenant_id'  => $this->tenantId,
+                'invoice_id' => $invoiceId,
+                'error'      => $e::class,
+            ]);
+            return ['error' => 'The payment could not be recorded. No changes were saved.'];
         }
 
-        // Step 2: Update invoice totals.
-        $newPaid   = (float) $invoice['amount_paid'] + $amount;
-        $newStatus = $newPaid >= (float) $invoice['total_due'] ? 'paid' : 'partial';
+        if (!isset($result['error'])) {
+            // payment_id, not reference_no: mask_card_numbers() treats the 17 digits
+            // of a PAY-YYYYmmddHHMMSS-NNN reference as a card number and masks it.
+            log_crm_event('info', 'Payment recorded', [
+                'tenant_id'  => $this->tenantId,
+                'invoice_id' => $invoiceId,
+                'payment_id' => $paymentId,
+                'amount'     => self::formatCents($amountCents),
+                'method'     => $paymentMethod,
+            ]);
+        }
 
-        db_query(
-            'UPDATE invoices SET amount_paid = ?, status = ?, '
-            . 'paid_at = ' . ($newStatus === 'paid' ? 'NOW()' : 'NULL') . ' '
-            . 'WHERE id = ? AND tenant_id = ?',
-            [$newPaid, $newStatus, $invoiceId, $this->tenantId]
-        );
+        return $result;
+    }
 
-        // Step 3: card_input is redacted by log_crm_event(); removed in MED-103.
-        log_crm_event('info', 'Payment recorded', [
-            'invoice_id' => $invoiceId,
-            'amount'     => $amount,
-            'method'     => $paymentMethod,
-            'card_input' => $cardNumber,
-        ]);
+    /**
+     * Whole cents for a money amount, or null when it is not finite or has more
+     * than 2 decimal places (e.g. 10.005).
+     */
+    private static function toCents(float $amount): ?int
+    {
+        if (!is_finite($amount) || abs($amount) > self::MAX_AMOUNT) {
+            return null;
+        }
 
-        return [
-            'reference_no' => $ref,
-            'new_paid'     => $newPaid,
-            'status'       => $newStatus,
-        ];
+        $cents = round($amount * 100);
+
+        return abs($amount * 100 - $cents) < 1e-6 ? (int) $cents : null;
+    }
+
+    private static function formatCents(int $cents): string
+    {
+        return number_format($cents / 100, 2, '.', '');
     }
 
     /**

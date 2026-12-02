@@ -21,6 +21,7 @@
         <testsuite name="integration">
             <file>tests/PatientSearchRegressionTest.php</file>
             <file>tests/ConnectionFactoryIntegrationTest.php</file>
+            <file>tests/BillingPaymentTest.php</file>
         </testsuite>
     </testsuites>
 </phpunit>
