@@ -5,8 +5,9 @@ declare(strict_types=1);
 /**
  * Utility Functions (migrated to PHP 8.3).
  *
- * PHP 5.x -> 8.x compatibility fixes only. Business logic (including the known
- * MED-103 billing behaviour) is intentionally unchanged.
+ * PHP 5.x -> 8.x compatibility fixes. Business logic (including the known
+ * MED-103 billing behaviour) is intentionally unchanged. Security exception:
+ * log_crm_event() now redacts PCI DSS / PII data (see redact_log_context()).
  */
 
 require_once __DIR__ . '/../config/config.php';
@@ -138,15 +139,101 @@ function encrypt_note_legacy(string $plaintext): string
 }
 
 /**
- * Application logger.
- * PCI DSS / PII HAZARD (Module 2, NOT fixed here): logs raw context arrays to disk
- * without redacting national_id, card_number, or clinical notes.
+ * Context keys whose values are never written to the log (PCI DSS / PII), matched
+ * as whole words of the key: card_input, cardNumber, national_id, clinical_notes,
+ * insurance_policy_no, payload, ... all match; patient_id, amount, method do not.
+ */
+const LOG_SENSITIVE_KEY_WORDS = [
+    'card', 'pan', 'cvv', 'cvc', 'expiry', 'national', 'nric', 'ssn',
+    'password', 'passwd', 'secret', 'token',
+    'address', 'phone', 'mobile', 'email', 'dob', 'birth',
+    'note', 'notes', 'policy', 'payload',
+];
+
+const LOG_REDACTED = '[REDACTED]';
+
+/**
+ * Mask anything that looks like a payment card number (13-19 digits, optionally
+ * separated by spaces or dashes), keeping only the last 4 digits (PCI DSS 3.4).
+ */
+function mask_card_numbers(string $text): string
+{
+    $masked = preg_replace_callback(
+        '/(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/',
+        static function (array $match): string {
+            $digits = (string) preg_replace('/\D/', '', $match[0]);
+            return str_repeat('*', strlen($digits) - 4) . substr($digits, -4);
+        },
+        $text
+    );
+
+    // preg_replace_callback() returns null only on a PCRE error: drop the text rather than log it.
+    return $masked ?? LOG_REDACTED;
+}
+
+/**
+ * Return a copy of a log context with sensitive keys redacted, card numbers masked
+ * in every string value, and objects replaced by their class name. Recursive.
  *
- * @param array<string, mixed> $context
+ * @param array<int|string, mixed> $context
+ * @return array<int|string, mixed>
+ */
+function redact_log_context(array $context): array
+{
+    $redacted = [];
+
+    foreach ($context as $key => $value) {
+        if (is_string($key) && log_key_is_sensitive($key)) {
+            $redacted[$key] = LOG_REDACTED;
+            continue;
+        }
+
+        $redacted[$key] = match (true) {
+            is_array($value)  => redact_log_context($value),
+            is_string($value) => mask_card_numbers($value),
+            is_object($value) => '[object ' . $value::class . ']',
+            default           => $value,
+        };
+    }
+
+    return $redacted;
+}
+
+/**
+ * True when any word of the key (split on _, -, space, dot and camelCase) is in
+ * LOG_SENSITIVE_KEY_WORDS.
+ */
+function log_key_is_sensitive(string $key): bool
+{
+    $snake = strtolower((string) preg_replace('/(?<=[a-z0-9])(?=[A-Z])/', '_', $key));
+    $words = preg_split('/[^a-z0-9]+/', $snake, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+
+    return array_intersect($words, LOG_SENSITIVE_KEY_WORDS) !== [];
+}
+
+/**
+ * Application logger.
+ *
+ * PCI DSS / PII: the context is passed through redact_log_context() and the
+ * message through mask_card_numbers() before anything is written, so callers that
+ * still pass raw data (e.g. BillingManager's card_input) no longer leak it.
+ * Callers should still log identifiers only.
+ *
+ * @param array<int|string, mixed> $context
  */
 function log_crm_event(string $level, string $message, array $context = []): void
 {
     $timestamp = date('Y-m-d H:i:s');
-    $line = sprintf("[%s] [%s] %s %s\n", $timestamp, strtoupper($level), $message, json_encode($context));
+    $json = json_encode(
+        redact_log_context($context),
+        JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR
+    );
+    $line = sprintf(
+        "[%s] [%s] %s %s\n",
+        $timestamp,
+        strtoupper($level),
+        mask_card_numbers($message),
+        $json === false ? '{}' : $json
+    );
     @file_put_contents(LOG_FILE, $line, FILE_APPEND);
 }
