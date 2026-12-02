@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MedCare\Tests;
 
+use AuditEventHandler;
 use BillingManager;
 use InvalidArgumentException;
 use PDO;
@@ -11,6 +12,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
+use RabbitMqQueue;
+use RedisCache;
 use Throwable;
 
 /**
@@ -49,6 +52,7 @@ final class BillingPaymentTest extends TestCase
         $root = dirname(__DIR__);
         require_once $root . '/config/db.php';
         require_once $root . '/classes/BillingManager.php';
+        require_once $root . '/classes/AuditEventHandler.php';
 
         $dbName = (string) DB_NAME;
         if ($dbName === '' || (string) DB_HOST === '') {
@@ -297,6 +301,88 @@ final class BillingPaymentTest extends TestCase
     }
 
     // ---------------------------------------------------------------------
+    // RabbitMQ outbox and audit deduplication
+    // (database/migrations/2026_12_02_event_outbox.sql)
+    // ---------------------------------------------------------------------
+
+    #[Test]
+    public function paymentEventStaysInTheOutboxWhenTheBrokerIsDown(): void
+    {
+        $this->requireOutboxMigration();
+        $this->expectErrorLog(); // the failed publish is logged
+
+        // Events enabled, broker unreachable (port 1: connection refused at once).
+        $queue = RabbitMqQueue::create([
+            'enabled'    => true,
+            'connection' => ['host' => '127.0.0.1', 'port' => 1, 'user' => 'test', 'password' => 'test', 'connection_timeout' => 0.5],
+        ]);
+        $manager = new BillingManager(self::TENANT_A, RedisCache::disabled(), $queue);
+
+        $res = $manager->recordPayment(
+            $this->invoiceIds['TEST-BM-UNPAID'], 25.0, 'card', $this->userIds[self::TENANT_A], self::TEST_CARD
+        );
+
+        // The payment is saved although RabbitMQ is down...
+        self::assertArrayNotHasKey('error', $res);
+        $payments = $this->payments('TEST-BM-UNPAID');
+        self::assertCount(1, $payments);
+
+        // ...and its event waits in the outbox for bin/outbox-relay.php.
+        $stmt = $this->pdo->prepare('SELECT * FROM event_outbox WHERE tenant_id = ?');
+        $stmt->execute([self::TENANT_A]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        self::assertCount(1, $rows);
+        self::assertSame('payment.recorded', $rows[0]['event']);
+        self::assertNull($rows[0]['published_at']);
+        self::assertSame('1', (string) $rows[0]['attempts']);
+        self::assertStringNotContainsString('4111', (string) $rows[0]['payload']);
+
+        $event = RabbitMqQueue::decodeEvent((string) $rows[0]['payload']);
+        self::assertNotNull($event);
+        self::assertSame($rows[0]['message_id'], $event['message_id']);
+        self::assertSame(self::TENANT_A, $event['tenant_id']);
+        $paymentId = $this->pdo->prepare('SELECT id FROM payments WHERE tenant_id = ? AND invoice_id = ?');
+        $paymentId->execute([self::TENANT_A, $this->invoiceIds['TEST-BM-UNPAID']]);
+        self::assertSame((int) $paymentId->fetchColumn(), $event['data']['payment_id']);
+        self::assertSame('25.00', $event['data']['amount']);
+        self::assertSame('partial', $event['data']['status']);
+    }
+
+    #[Test]
+    public function aRedeliveredEventWritesOneAuditRow(): void
+    {
+        $this->requireOutboxMigration();
+
+        $event = RabbitMqQueue::decodeEvent(RabbitMqQueue::encodeEvent('payment.recorded', self::TENANT_A, [
+            'invoice_id'  => $this->invoiceIds['TEST-BM-UNPAID'],
+            'payment_id'  => 123,
+            'recorded_by' => $this->userIds[self::TENANT_A],
+        ])['body']);
+        self::assertNotNull($event);
+
+        $handler = new AuditEventHandler();
+        self::assertTrue($handler->handle($event));
+        self::assertFalse($handler->handle($event)); // same message_id: ignored
+
+        $stmt = $this->pdo->prepare('SELECT tenant_id, user_id, action, entity_type, entity_id FROM audit_logs WHERE message_id = ?');
+        $stmt->execute([$event['message_id']]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        self::assertCount(1, $rows);
+        self::assertSame(
+            [
+                'tenant_id'   => (string) self::TENANT_A,
+                'user_id'     => (string) $this->userIds[self::TENANT_A],
+                'action'      => 'payment_recorded',
+                'entity_type' => 'payment',
+                'entity_id'   => '123',
+            ],
+            array_map('strval', $rows[0])
+        );
+    }
+
+    // ---------------------------------------------------------------------
     // listInvoices() and small helpers
     // ---------------------------------------------------------------------
 
@@ -337,6 +423,23 @@ final class BillingPaymentTest extends TestCase
     private function manager(int $tenantId): BillingManager
     {
         return new BillingManager($tenantId);
+    }
+
+    private function hasOutboxMigration(): bool
+    {
+        $stmt = $this->pdo->query(
+            "SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'event_outbox')"
+            . " + (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'audit_logs' AND column_name = 'message_id')"
+        );
+
+        return (int) $stmt->fetchColumn() === 2;
+    }
+
+    private function requireOutboxMigration(): void
+    {
+        if (!$this->hasOutboxMigration()) {
+            self::markTestSkipped('Apply database/migrations/2026_12_02_event_outbox.sql to the PHP 8 database first.');
+        }
     }
 
     private function addInvoice(int $tenantId, string $invoiceNo, string $totalDue, string $paid, string $status): void
@@ -383,6 +486,11 @@ final class BillingPaymentTest extends TestCase
     private function removeFixtures(): void
     {
         $ids = [self::TENANT_A, self::TENANT_B];
+
+        // event_outbox references tenants: delete it first, when the migration is applied.
+        if ($this->hasOutboxMigration()) {
+            $this->pdo->prepare('DELETE FROM event_outbox WHERE tenant_id IN (?, ?)')->execute($ids);
+        }
 
         foreach (['payments', 'audit_logs', 'invoices', 'appointments', 'patients', 'users'] as $table) {
             $this->pdo->prepare("DELETE FROM {$table} WHERE tenant_id IN (?, ?)")->execute($ids);

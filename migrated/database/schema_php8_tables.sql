@@ -138,8 +138,29 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   entity_id INT DEFAULT NULL,
   details TEXT,
   ip_address VARCHAR(45) DEFAULT NULL,
+  message_id CHAR(32) DEFAULT NULL, -- RabbitMQ message id: a redelivered event is not logged twice
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
+  UNIQUE KEY uq_audit_message (message_id),
   KEY idx_audit_tenant (tenant_id, created_at),
   CONSTRAINT fk_audit_tenant FOREIGN KEY (tenant_id) REFERENCES tenants (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 8. Event outbox (RabbitMQ): events written in the same transaction as the
+--    payment / patient, published after commit or by bin/outbox-relay.php.
+--    Existing databases: database/migrations/2026_12_02_event_outbox.sql.
+CREATE TABLE IF NOT EXISTS event_outbox (
+  id BIGINT NOT NULL AUTO_INCREMENT,
+  tenant_id INT NOT NULL,
+  message_id CHAR(32) NOT NULL,
+  event VARCHAR(64) NOT NULL,
+  payload TEXT NOT NULL,
+  attempts INT NOT NULL DEFAULT 0,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  published_at DATETIME DEFAULT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_outbox_message (message_id),
+  KEY idx_outbox_pending (published_at, id),
+  KEY idx_outbox_tenant (tenant_id, created_at),
+  CONSTRAINT fk_outbox_tenant FOREIGN KEY (tenant_id) REFERENCES tenants (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -1,9 +1,17 @@
 FROM php:8.3-apache
 
-# Target PHP 8.3 extensions (no ext-mysql, no ext-mcrypt)
-RUN docker-php-ext-install pdo pdo_mysql mysqli
+# Target PHP 8.3 extensions (no ext-mysql, no ext-mcrypt):
+#   pdo, pdo_mysql, mysqli  database (PDO is what the app uses)
+#   sockets                 required by php-amqplib/php-amqplib (RabbitMQ)
+#   bcmath                  used by php-amqplib for 64-bit AMQP integers
+#   pcntl                   clean SIGTERM shutdown of bin/queue-worker.php
+# mbstring (also required by php-amqplib) is already built into this image.
+# Redis needs no extension: the app uses predis/predis (pure PHP).
+RUN docker-php-ext-install pdo pdo_mysql mysqli sockets bcmath pcntl
 
 # Serve from /var/www/html/public
 RUN sed -i 's!/var/www/html!/var/www/html/public!g' /etc/apache2/sites-available/000-default.conf
 
+# Composer is not run in the image: run `composer install` on the host. The
+# project (vendor/ included) is bind-mounted at /var/www/html by docker-compose.yml.
 WORKDIR /var/www/html

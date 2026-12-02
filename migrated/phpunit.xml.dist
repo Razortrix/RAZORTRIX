@@ -7,6 +7,13 @@
          displayDetailsOnTestsThatTriggerDeprecations="true"
          displayDetailsOnTestsThatTriggerErrors="true"
          displayDetailsOnTestsThatTriggerWarnings="true">
+    <!-- Tests always hit the database: no Redis cache (a cached result could outlive
+         a rolled-back test transaction) and no RabbitMQ events. force="true" wins
+         over .env and the real environment (tests/bootstrap.php keeps set values). -->
+    <php>
+        <env name="REDIS_ENABLED" value="0" force="true"/>
+        <env name="RABBITMQ_ENABLED" value="0" force="true"/>
+    </php>
     <testsuites>
         <!-- Pure functions, no database required. -->
         <testsuite name="unit">
@@ -16,6 +23,8 @@
             <file>tests/LogRedactionTest.php</file>
             <file>tests/PatientCreateValidationTest.php</file>
             <file>tests/ConnectionFactoryTest.php</file>
+            <file>tests/RedisCacheTest.php</file>
+            <file>tests/RabbitMqQueueTest.php</file>
         </testsuite>
         <!-- Needs the target DB (DB_NAME_MIGRATED / TEST_DB_NAME); every test rolls back. -->
         <testsuite name="integration">

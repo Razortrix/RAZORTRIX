@@ -11,6 +11,13 @@ version: "3.8"
 # and in .env set DB_HOST=mysql57, DB_PORT=3306, DB_NAME=medcare_crm and
 # DB_NAME_MIGRATED=medcare_crm. The container creates DB_USER / DB_PASS as a
 # normal (non-root) user with access to medcare_crm only.
+#
+# Redis (cache) and RabbitMQ (events) for the PHP 8.3 app. Also required in .env:
+# REDIS_PASSWORD, RABBITMQ_USER, RABBITMQ_PASSWORD. The hosts are set here
+# (redis / rabbitmq), so .env can keep REDIS_HOST / RABBITMQ_HOST=127.0.0.1 for
+# running without Docker. Run `composer install` on the host first: the image
+# does not run Composer, vendor/ comes in through the bind mount.
+# RabbitMQ management UI: http://127.0.0.1:15672 (RABBITMQ_USER / RABBITMQ_PASSWORD).
 
 services:
   mysql57:
@@ -28,6 +35,39 @@ services:
       - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
       - ./database/seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
     command: --sql-mode="NO_ENGINE_SUBSTITUTION"
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: medcare_redis
+    environment:
+      # Read by redis-cli (healthcheck) and by the command below; $$ keeps the
+      # password out of the rendered compose config.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDISCLI_AUTH\" --maxmemory 128mb --maxmemory-policy volatile-lru"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: medcare_rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   php56-legacy:
     build:
@@ -61,8 +101,78 @@ services:
       DB_NAME: ${DB_NAME_MIGRATED:?set DB_NAME_MIGRATED (PHP 8 database) in .env}
       # Used by the pre-launch gate (ConnectionFactory / tests/bootstrap.php).
       DB_NAME_MIGRATED: ${DB_NAME_MIGRATED:?set DB_NAME_MIGRATED (PHP 8 database) in .env}
+      # Cache (config/redis.php). The test suite forces it off (phpunit.xml.dist).
+      REDIS_ENABLED: ${REDIS_ENABLED:-1}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      # Events (config/rabbitmq.php). The test suite forces it off (phpunit.xml.dist).
+      RABBITMQ_ENABLED: ${RABBITMQ_ENABLED:-1}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
     # Pre-launch gate: Apache starts only if tests/tests.php passes
     # (needs vendor/ installed with dev dependencies: composer install).
     command: ["sh", "-c", "php tests/tests.php && exec apache2-foreground"]
+    # Not service_healthy: the app fails open without Redis / RabbitMQ.
+    depends_on:
+      - redis
+      - rabbitmq
     volumes:
       - .:/var/www/html
+
+  # Publishes events left in event_outbox while RabbitMQ was down (bin/outbox-relay.php).
+  # Run exactly one.
+  outbox-relay:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php83
+    container_name: medcare_outbox_relay
+    command: ["php", "bin/outbox-relay.php"]
+    restart: unless-stopped
+    environment:
+      DB_HOST: ${DB_HOST:?set DB_HOST in .env}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:?set DB_USER in .env}
+      DB_PASS: ${DB_PASS:?set DB_PASS in .env}
+      DB_NAME: ${DB_NAME_MIGRATED:?set DB_NAME_MIGRATED (PHP 8 database) in .env}
+      RABBITMQ_ENABLED: 1
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - .:/var/www/html
+
+  # Consumes medcare.audit and writes audit_logs (bin/queue-worker.php).
+  queue-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php83
+    container_name: medcare_queue_worker
+    command: ["php", "bin/queue-worker.php"]
+    restart: unless-stopped
+    environment:
+      DB_HOST: ${DB_HOST:?set DB_HOST in .env}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:?set DB_USER in .env}
+      DB_PASS: ${DB_PASS:?set DB_PASS in .env}
+      # audit_logs of the PHP 8 database, never the legacy one.
+      DB_NAME: ${DB_NAME_MIGRATED:?set DB_NAME_MIGRATED (PHP 8 database) in .env}
+      RABBITMQ_ENABLED: 1
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - .:/var/www/html
+
+volumes:
+  rabbitmq_data:

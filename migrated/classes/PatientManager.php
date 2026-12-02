@@ -31,10 +31,29 @@ declare(strict_types=1);
  *
  * PII / PCI DSS: createPatient() no longer logs the raw request payload
  * (national_id, address, phone, email); only tenant and patient ids are logged.
+ *
+ * Caching (Redis, classes/RedisCache.php, config/redis.php):
+ *  - searchPatients() results are cached per tenant (scope 'patients'), keyed by a
+ *    hash of the SQL and bound values. A failed query is never cached.
+ *  - createPatient() invalidates the tenant's 'patients' scope after the insert.
+ *  - getPatientById() is NOT cached: it returns SELECT * including national_id,
+ *    which must not be copied into Redis.
+ *
+ * Events (RabbitMQ, classes/EventOutbox.php, config/rabbitmq.php):
+ *  - createPatient() writes a 'patient.created' event (tenant_id and patient_id
+ *    only) to event_outbox in the SAME transaction as the insert, then publishes
+ *    it after COMMIT. If RabbitMQ is down, bin/outbox-relay.php sends it later.
+ *
+ * Both are off unless REDIS_ENABLED / RABBITMQ_ENABLED are set. Redis fails open;
+ * with RabbitMQ enabled, the event_outbox table must exist
+ * (database/migrations/2026_12_02_event_outbox.sql).
  */
 
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/helpers.php';
+require_once __DIR__ . '/RedisCache.php';
+require_once __DIR__ . '/RabbitMqQueue.php';
+require_once __DIR__ . '/EventOutbox.php';
 
 class PatientManager
 {
@@ -50,22 +69,37 @@ class PatientManager
     /** Earliest accepted date of birth (YYYY-MM-DD, compared as a string). */
     private const string MIN_DOB = '1900-01-01';
 
+    /** RedisCache scope of patient search results. */
+    private const string CACHE_SCOPE = 'patients';
+
+    /** RabbitMQ event published after a patient is created. */
+    private const string EVENT_CREATED = 'patient.created';
+
     private readonly int $tenantId;
 
     /** Last SQL built by searchPatients() (placeholders only, never bound values). */
     private ?string $lastQuery = null;
 
+    private readonly RedisCache $cache;
+
+    private readonly RabbitMqQueue $events;
+
     /**
+     * Existing callers keep using `new PatientManager($tenantId)`: the cache and
+     * event publisher then come from config/redis.php and config/rabbitmq.php.
+     *
      * @throws InvalidArgumentException when no valid tenant is given: every query in
      *         this class is tenant-scoped, so fail closed instead of querying tenant 0.
      */
-    public function __construct(int $tenantId)
+    public function __construct(int $tenantId, ?RedisCache $cache = null, ?RabbitMqQueue $events = null)
     {
         if ($tenantId < 1) {
             throw new InvalidArgumentException('A valid tenant id is required.');
         }
 
         $this->tenantId = $tenantId;
+        $this->cache    = $cache ?? RedisCache::fromConfig();
+        $this->events   = $events ?? RabbitMqQueue::fromConfig();
     }
 
     public function getLastQuery(): ?string
@@ -120,7 +154,18 @@ class PatientManager
 
         $this->lastQuery = $sql;
 
-        $rows = db_fetch_all(db_query($sql, $params));
+        // Cached per tenant; the key is a hash of the exact SQL and bound values.
+        // serialize() (not json_encode) so invalid UTF-8 keywords cannot collide.
+        $rows = $this->cache->rememberForTenant(
+            $this->tenantId,
+            self::CACHE_SCOPE,
+            $sql . "\n" . serialize($params),
+            static function () use ($sql, $params): ?array {
+                $stmt = db_query($sql, $params);
+
+                return $stmt === false ? null : db_fetch_all($stmt);
+            }
+        ) ?? [];
 
         $formatted = [];
         foreach ($rows as $patient) {
@@ -205,7 +250,7 @@ class PatientManager
              . 'VALUES (:tenant_id, :mrn, :first_name, :last_name, :dob, :gender, :national_id, '
              . ':phone, :email, :address, :insurance_provider, :insurance_policy_no, :status)';
 
-        $stmt = db_query($sql, [
+        $params = [
             'tenant_id'           => $this->tenantId,
             'mrn'                 => $mrn,
             'first_name'          => $firstName,
@@ -221,13 +266,40 @@ class PatientManager
             'insurance_provider'  => $insurance,
             'insurance_policy_no' => $policyNo,
             'status'              => 'active',
-        ]);
+        ];
 
-        if ($stmt === false) {
-            return ['error' => 'Failed to create patient'];
+        $outboxId = null;
+
+        try {
+            // One transaction: the patient.created event (outbox row) exists
+            // exactly when the patient does.
+            $newId = db_transaction(function () use ($sql, $params, &$outboxId): ?int {
+                if (db_query($sql, $params) === false) {
+                    return null; // e.g. duplicate MRN: nothing was written
+                }
+
+                $id = db_last_insert_id();
+
+                if ($this->events->isEnabled()) {
+                    $outboxId = EventOutbox::record($this->tenantId, self::EVENT_CREATED, [
+                        'patient_id' => $id,
+                    ]);
+                }
+
+                return $id;
+            });
+        } catch (Throwable $e) {
+            // Rolled back by db_transaction(). Exception class only: no PII.
+            log_crm_event('error', 'Patient creation failed and was rolled back', [
+                'tenant_id' => $this->tenantId,
+                'error'     => $e::class,
+            ]);
+            $newId = null;
         }
 
-        $newId = db_last_insert_id();
+        if ($newId === null) {
+            return ['error' => 'Failed to create patient'];
+        }
 
         // PII / PCI DSS: the legacy call logged the full payload (national_id, address,
         // phone, email). Log identifiers only.
@@ -235,6 +307,13 @@ class PatientManager
             'tenant_id'  => $this->tenantId,
             'patient_id' => $newId,
         ]);
+
+        // After COMMIT: new searches must see the patient; publish the event now
+        // (if RabbitMQ is down it stays in the outbox for bin/outbox-relay.php).
+        $this->cache->invalidateTenant($this->tenantId, self::CACHE_SCOPE);
+        if ($outboxId !== null) {
+            EventOutbox::dispatch($this->events, $this->tenantId, [$outboxId]);
+        }
 
         return ['id' => $newId];
     }

@@ -21,10 +21,29 @@ declare(strict_types=1);
  * amount validation (> 0, <= outstanding balance), and no card data in logs.
  * NOT changed: calculate_invoice_total() still applies GST before insurance;
  * that is waiting for Finance to confirm the rule.
+ *
+ * Caching (Redis, classes/RedisCache.php, config/redis.php):
+ *  - listInvoices() results are cached per tenant (scope 'invoices'), keyed by a
+ *    hash of the SQL and bound values. A failed query is never cached.
+ *  - recordPayment() invalidates the tenant's 'invoices' scope after COMMIT.
+ *
+ * Events (RabbitMQ, classes/EventOutbox.php, config/rabbitmq.php):
+ *  - recordPayment() writes a 'payment.recorded' event to event_outbox in the SAME
+ *    transaction as the payment (ids, amount, method, new status: never card
+ *    data), then publishes it after COMMIT. If RabbitMQ is down the event stays
+ *    in the outbox and bin/outbox-relay.php sends it later: none is lost. If the
+ *    outbox row cannot be written, the payment is rolled back.
+ *
+ * Both are off unless REDIS_ENABLED / RABBITMQ_ENABLED are set. Redis fails open;
+ * with RabbitMQ enabled, the event_outbox table must exist
+ * (database/migrations/2026_12_02_event_outbox.sql).
  */
 
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/helpers.php';
+require_once __DIR__ . '/RedisCache.php';
+require_once __DIR__ . '/RabbitMqQueue.php';
+require_once __DIR__ . '/EventOutbox.php';
 
 class BillingManager
 {
@@ -34,19 +53,34 @@ class BillingManager
     /** Largest value a DECIMAL(10,2) money column can hold. */
     private const float MAX_AMOUNT = 99999999.99;
 
+    /** RedisCache scope of invoice lists. */
+    private const string CACHE_SCOPE = 'invoices';
+
+    /** RabbitMQ event published after a payment is committed. */
+    private const string EVENT_PAYMENT_RECORDED = 'payment.recorded';
+
     private readonly int $tenantId;
 
+    private readonly RedisCache $cache;
+
+    private readonly RabbitMqQueue $events;
+
     /**
+     * Existing callers keep using `new BillingManager($tenantId)`: the cache and
+     * event publisher then come from config/redis.php and config/rabbitmq.php.
+     *
      * @throws InvalidArgumentException when no valid tenant is given: every query in
      *         this class is tenant-scoped, so fail closed instead of querying tenant 0.
      */
-    public function __construct(int $tenantId)
+    public function __construct(int $tenantId, ?RedisCache $cache = null, ?RabbitMqQueue $events = null)
     {
         if ($tenantId < 1) {
             throw new InvalidArgumentException('A valid tenant id is required.');
         }
 
         $this->tenantId = $tenantId;
+        $this->cache    = $cache ?? RedisCache::fromConfig();
+        $this->events   = $events ?? RabbitMqQueue::fromConfig();
     }
 
     /**
@@ -67,16 +101,29 @@ class BillingManager
             $params[] = $status;
         }
 
-        $invoices = db_fetch_all(db_query($sql, $params));
+        // Cached per tenant; the key is a hash of the exact SQL and bound values.
+        return $this->cache->rememberForTenant(
+            $this->tenantId,
+            self::CACHE_SCOPE,
+            $sql . "\n" . serialize($params),
+            static function () use ($sql, $params): ?array {
+                $stmt = db_query($sql, $params);
+                if ($stmt === false) {
+                    return null;
+                }
 
-        // Was create_function(): highest total_due first. Values are DECIMAL
-        // strings, so compare them as numbers.
-        usort(
-            $invoices,
-            static fn (array $a, array $b): int => (float) $b['total_due'] <=> (float) $a['total_due']
-        );
+                $invoices = db_fetch_all($stmt);
 
-        return $invoices;
+                // Was create_function(): highest total_due first. Values are DECIMAL
+                // strings, so compare them as numbers.
+                usort(
+                    $invoices,
+                    static fn (array $a, array $b): int => (float) $b['total_due'] <=> (float) $a['total_due']
+                );
+
+                return $invoices;
+            }
+        ) ?? [];
     }
 
     /**
@@ -118,9 +165,10 @@ class BillingManager
         }
 
         $paymentId = 0;
+        $outboxId  = null;
 
         try {
-            $result = db_transaction(function () use ($invoiceId, $amountCents, $paymentMethod, $recordedBy, &$paymentId): array {
+            $result = db_transaction(function () use ($invoiceId, $amountCents, $paymentMethod, $recordedBy, &$paymentId, &$outboxId): array {
                 $invoice = db_fetch_one(db_query(
                     'SELECT id, total_due, amount_paid, status FROM invoices '
                     . 'WHERE id = ? AND tenant_id = ? LIMIT 1 FOR UPDATE',
@@ -168,6 +216,20 @@ class BillingManager
                 }
                 $paymentId = db_last_insert_id();
 
+                // Same transaction: the event exists exactly when the payment does.
+                // Ids, not reference_no: redact_log_context() would mask its 17
+                // digits as a card number.
+                if ($this->events->isEnabled()) {
+                    $outboxId = EventOutbox::record($this->tenantId, self::EVENT_PAYMENT_RECORDED, [
+                        'invoice_id'  => $invoiceId,
+                        'payment_id'  => $paymentId,
+                        'amount'      => self::formatCents($amountCents),
+                        'method'      => $paymentMethod,
+                        'status'      => $newStatus,
+                        'recorded_by' => $recordedBy,
+                    ]);
+                }
+
                 return [
                     'reference_no' => $ref,
                     'new_paid'     => $newPaidCents / 100.0,
@@ -194,6 +256,12 @@ class BillingManager
                 'amount'     => self::formatCents($amountCents),
                 'method'     => $paymentMethod,
             ]);
+
+            // After COMMIT (db_transaction() has returned).
+            $this->cache->invalidateTenant($this->tenantId, self::CACHE_SCOPE);
+            if ($outboxId !== null) {
+                EventOutbox::dispatch($this->events, $this->tenantId, [$outboxId]);
+            }
         }
 
         return $result;
