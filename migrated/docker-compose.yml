@@ -1,14 +1,29 @@
 version: "3.8"
 
+# Database settings come from migrated/.env (Compose reads it automatically),
+# never hard-coded: the apps connect as your traineeXX account, never as root
+# (CLAUDE.md). Required in .env: DB_HOST, DB_USER, DB_PASS, DB_NAME (legacy DB),
+# DB_NAME_MIGRATED (PHP 8 DB). DB_PORT defaults to 3306.
+#
+# By default both apps use the shared trainee server named in DB_HOST.
+# To use a local MySQL 5.7 instead:
+#   docker compose --profile local-db up
+# and in .env set DB_HOST=mysql57, DB_PORT=3306, DB_NAME=medcare_crm and
+# DB_NAME_MIGRATED=medcare_crm. The container creates DB_USER / DB_PASS as a
+# normal (non-root) user with access to medcare_crm only.
+
 services:
   mysql57:
     image: mysql:5.7
     container_name: medcare_mysql57
+    profiles: ["local-db"]
     environment:
-      MYSQL_ROOT_PASSWORD: root
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
       MYSQL_DATABASE: medcare_crm
+      MYSQL_USER: ${DB_USER:?set DB_USER in .env}
+      MYSQL_PASSWORD: ${DB_PASS:?set DB_PASS in .env}
     ports:
-      - "3307:3306"
+      - "127.0.0.1:3307:3306"
     volumes:
       - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
       - ./database/seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
@@ -22,14 +37,13 @@ services:
     ports:
       - "8056:80"
     environment:
-      DB_HOST: mysql57
-      DB_USER: root
-      DB_PASS: root
-      DB_NAME: medcare_crm
+      DB_HOST: ${DB_HOST:?set DB_HOST in .env}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:?set DB_USER in .env}
+      DB_PASS: ${DB_PASS:?set DB_PASS in .env}
+      DB_NAME: ${DB_NAME:?set DB_NAME (legacy database) in .env}
     volumes:
       - .:/var/www/html
-    depends_on:
-      - mysql57
 
   php83-target:
     build:
@@ -39,11 +53,11 @@ services:
     ports:
       - "8083:80"
     environment:
-      DB_HOST: mysql57
-      DB_USER: root
-      DB_PASS: root
-      DB_NAME: medcare_crm
+      DB_HOST: ${DB_HOST:?set DB_HOST in .env}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:?set DB_USER in .env}
+      DB_PASS: ${DB_PASS:?set DB_PASS in .env}
+      # The PHP 8.3 app must never write to the legacy database.
+      DB_NAME: ${DB_NAME_MIGRATED:?set DB_NAME_MIGRATED (PHP 8 database) in .env}
     volumes:
       - .:/var/www/html
-    depends_on:
-      - mysql57
