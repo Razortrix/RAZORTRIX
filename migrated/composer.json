@@ -1,0 +1,35 @@
+{
+    "name": "medcare/crm-legacy",
+    "description": "MedCare Medical CRM - migration target: PHP 8.3+ with PDO (MariaDB / MySQL)",
+    "type": "project",
+    "require": {
+        "php": "^8.3",
+        "ext-ctype": "*",
+        "ext-json": "*",
+        "ext-openssl": "*",
+        "ext-pdo": "*",
+        "ext-pdo_mysql": "*",
+        "ext-session": "*"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.5 || ^12.0"
+    },
+    "autoload": {
+        "classmap": [
+            "classes/"
+        ]
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "MedCare\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "test:unit": "phpunit --testsuite unit",
+        "test:integration": "phpunit --testsuite integration"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
