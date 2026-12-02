@@ -1,109 +1,141 @@
 <?php
+
+declare(strict_types=1);
+
 /**
- * Legacy BillingManager (PHP 5.6 style)
+ * BillingManager (migrated to PHP 8.3 / PDO).
  *
- * Intentional issues for training:
- *  - PHP 4-style constructor (removed in PHP 8.0)
- *  - create_function() for sorting invoices (deprecated PHP 7.2, removed PHP 8.0)
- *  - count() called on possibly-null variable (TypeError in PHP 8.0)
- *  - Missing database transaction in recordPayment() (Module 8 exercise)
- *  - Ticket MED-103: Partial payment status & overpayment edge cases
+ * PHP 5.6 -> 8.3 changes (compatibility only; business rules are unchanged):
+ *  - PHP 4-style constructor BillingManager() -> __construct() (old style removed in PHP 8.0).
+ *  - `var $tenant_id` -> typed, private readonly int $tenantId.
+ *  - create_function() (removed in PHP 8.0) -> static closure using <=>.
+ *  - mysql_num_rows() / mysql_fetch_assoc() (removed in PHP 7.0) -> db_fetch_one().
+ *  - Concatenated, db_escape()d SQL -> PDO prepared statements with bound parameters.
+ *  - count(null) (TypeError in PHP 8.0) -> returns 0 for a missing item list.
+ *  - rand() -> random_int() for the payment reference suffix.
+ *
+ * Tenant isolation: listInvoices() joins patients on the invoice's tenant_id too,
+ * so a cross-tenant patient_id can never show another clinic's patient name.
  */
 
-require_once dirname(__FILE__) . '/../config/db.php';
-require_once dirname(__FILE__) . '/../includes/helpers.php';
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../includes/helpers.php';
 
-class BillingManager {
-    var $tenant_id;
+class BillingManager
+{
+    private readonly int $tenantId;
 
-    // PHP 4-style constructor
-    function BillingManager($tenant_id) {
-        $this->tenant_id = (int)$tenant_id;
+    /**
+     * @throws InvalidArgumentException when no valid tenant is given: every query in
+     *         this class is tenant-scoped, so fail closed instead of querying tenant 0.
+     */
+    public function __construct(int $tenantId)
+    {
+        if ($tenantId < 1) {
+            throw new InvalidArgumentException('A valid tenant id is required.');
+        }
+
+        $this->tenantId = $tenantId;
     }
 
-    function listInvoices($status = null) {
-        $sql = "SELECT i.*, p.first_name, p.last_name, p.mrn "
-             . "FROM invoices i "
-             . "JOIN patients p ON p.id = i.patient_id "
-             . "WHERE i.tenant_id = " . $this->tenant_id;
+    /**
+     * The tenant's invoices, highest total_due first, optionally filtered by status.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function listInvoices(?string $status = null): array
+    {
+        $sql = 'SELECT i.*, p.first_name, p.last_name, p.mrn '
+             . 'FROM invoices i '
+             . 'JOIN patients p ON p.id = i.patient_id AND p.tenant_id = i.tenant_id '
+             . 'WHERE i.tenant_id = ?';
+        $params = [$this->tenantId];
 
         if ($status !== null && $status !== '') {
-            $sql .= " AND i.status = '" . db_escape($status) . "'";
+            $sql     .= ' AND i.status = ?';
+            $params[] = $status;
         }
 
-        $res = db_query($sql);
-        $invoices = db_fetch_all($res);
+        $invoices = db_fetch_all(db_query($sql, $params));
 
-        // Removed in PHP 8.0: create_function()
-        if (count($invoices) > 1) {
-            usort($invoices, create_function('$a, $b', '
-                if ($a["total_due"] == $b["total_due"]) return 0;
-                return ($a["total_due"] < $b["total_due"]) ? 1 : -1;
-            '));
-        }
+        // Was create_function(): highest total_due first. Values are DECIMAL
+        // strings, so compare them as numbers.
+        usort(
+            $invoices,
+            static fn (array $a, array $b): int => (float) $b['total_due'] <=> (float) $a['total_due']
+        );
 
         return $invoices;
     }
 
     /**
      * Record a patient payment against an invoice.
-     * MODULE 8 TARGET:
-     *  - No SQL transaction around INSERT payments + UPDATE invoices + INSERT audit_logs
-     *  - Does not reject negative or zero amounts
-     *  - Allows overpayment without validation
-     *  - Uses string interpolation instead of prepared statements
+     *
+     * Still has the MED-103 issues (fixed separately): no transaction, no amount
+     * validation, and card_input is passed to the logger.
+     *
+     * @return array{error:string}|array{reference_no:string, new_paid:float, status:string}
      */
-    function recordPayment($invoice_id, $amount, $payment_method, $recorded_by, $card_number = '') {
-        $invoice_id = (int)$invoice_id;
-        $amount     = (float)$amount;
-        $method     = db_escape($payment_method);
-        $user_id    = (int)$recorded_by;
-
-        $sql = "SELECT * FROM invoices WHERE id = $invoice_id AND tenant_id = " . $this->tenant_id . " LIMIT 1";
-        $res = db_query($sql);
-        if (!$res || mysql_num_rows($res) == 0) {
-            return array('error' => 'Invoice not found');
-        }
-        $invoice = mysql_fetch_assoc($res);
-
-        $ref = 'PAY-' . date('YmdHis') . '-' . rand(100, 999);
-
-        // Step 1: Insert payment (no transaction!)
-        $insert_sql = "INSERT INTO payments (tenant_id, invoice_id, amount, payment_method, reference_no, recorded_by) "
-                    . "VALUES (" . $this->tenant_id . ", $invoice_id, $amount, '$method', '$ref', $user_id)";
-        $ok1 = db_query($insert_sql);
-        if (!$ok1) {
-            return array('error' => 'Failed to insert payment');
-        }
-
-        // Step 2: Update invoice totals (if this fails, payment is orphaned!)
-        $new_paid = $invoice['amount_paid'] + $amount;
-        $new_status = ($new_paid >= $invoice['total_due']) ? 'paid' : 'partial';
-        $paid_at_sql = ($new_status == 'paid') ? "NOW()" : "NULL";
-
-        $update_sql = "UPDATE invoices SET amount_paid = $new_paid, status = '$new_status', paid_at = $paid_at_sql "
-                    . "WHERE id = $invoice_id AND tenant_id = " . $this->tenant_id;
-        db_query($update_sql);
-
-        // Step 3: PCI DSS HAZARD: Logs raw $card_number if provided!
-        log_crm_event('info', 'Payment recorded', array(
-            'invoice_id' => $invoice_id,
-            'amount'     => $amount,
-            'method'     => $payment_method,
-            'card_input' => $card_number
+    public function recordPayment(
+        int $invoiceId,
+        float $amount,
+        string $paymentMethod,
+        int $recordedBy,
+        string $cardNumber = ''
+    ): array {
+        $invoice = db_fetch_one(db_query(
+            'SELECT * FROM invoices WHERE id = ? AND tenant_id = ? LIMIT 1',
+            [$invoiceId, $this->tenantId]
         ));
+        if ($invoice === null) {
+            return ['error' => 'Invoice not found'];
+        }
 
-        return array(
-            'reference_no' => $ref,
-            'new_paid'     => $new_paid,
-            'status'       => $new_status
+        $ref = 'PAY-' . date('YmdHis') . '-' . random_int(100, 999);
+
+        // Step 1: Insert payment (no transaction yet: MED-103).
+        $ok = db_query(
+            'INSERT INTO payments (tenant_id, invoice_id, amount, payment_method, reference_no, recorded_by) '
+            . 'VALUES (?, ?, ?, ?, ?, ?)',
+            [$this->tenantId, $invoiceId, $amount, $paymentMethod, $ref, $recordedBy]
         );
+        if ($ok === false) {
+            return ['error' => 'Failed to insert payment'];
+        }
+
+        // Step 2: Update invoice totals.
+        $newPaid   = (float) $invoice['amount_paid'] + $amount;
+        $newStatus = $newPaid >= (float) $invoice['total_due'] ? 'paid' : 'partial';
+
+        db_query(
+            'UPDATE invoices SET amount_paid = ?, status = ?, '
+            . 'paid_at = ' . ($newStatus === 'paid' ? 'NOW()' : 'NULL') . ' '
+            . 'WHERE id = ? AND tenant_id = ?',
+            [$newPaid, $newStatus, $invoiceId, $this->tenantId]
+        );
+
+        // Step 3: card_input is redacted by log_crm_event(); removed in MED-103.
+        log_crm_event('info', 'Payment recorded', [
+            'invoice_id' => $invoiceId,
+            'amount'     => $amount,
+            'method'     => $paymentMethod,
+            'card_input' => $cardNumber,
+        ]);
+
+        return [
+            'reference_no' => $ref,
+            'new_paid'     => $newPaid,
+            'status'       => $newStatus,
+        ];
     }
 
     /**
-     * Count line items (PHP 8.0 TypeError when $items is null).
+     * Count line items. A missing list counts as 0 (count(null) is a TypeError in PHP 8).
+     *
+     * @param array<mixed>|null $items
      */
-    function countBillableItems($items = null) {
-        return count($items);
+    public function countBillableItems(?array $items = null): int
+    {
+        return $items === null ? 0 : count($items);
     }
 }

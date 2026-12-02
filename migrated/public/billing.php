@@ -1,24 +1,50 @@
 <?php
+
+declare(strict_types=1);
+
 /**
- * MedCare CRM - Billing & Invoices Page (PHP 5.6)
+ * MedCare CRM - Billing & Invoices Page
  * Used in Module 4 (Baseline), Module 8 (Database Access & Transactions - MED-103)
+ *
+ * PHP 5.6 -> 8.3 changes (compatibility only):
+ *  - declare(strict_types=1); dirname(__FILE__) -> __DIR__.
+ *  - Undefined index reads on $_SERVER / $_POST / $_GET ("Undefined array key"
+ *    warning in PHP 8.0) -> null coalescing; array-valued input is treated as missing.
+ *  - Loose == comparisons -> strict ===.
+ *  - number_format() on DECIMAL strings is a TypeError under strict_types -> (float).
+ *  - Every value echoed into HTML goes through $e() (APP_NAME was unescaped).
  */
 
-require_once dirname(__FILE__) . '/../includes/auth.php';
-require_once dirname(__FILE__) . '/../classes/BillingManager.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../classes/BillingManager.php';
 
 require_login();
+
+/** HTML-escape any fetched / request value; null and non-scalars become ''. */
+$e = static fn (mixed $value): string =>
+    htmlspecialchars(is_scalar($value) ? (string) $value : '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+
+/** A request field as a string; missing or array-valued fields become ''. */
+$field = static fn (array $source, string $key): string =>
+    isset($source[$key]) && is_string($source[$key]) ? $source[$key] : '';
+
+/** Format a DECIMAL column (returned as a string) as money. */
+$money = static fn (mixed $value): string => number_format((float) $value, 2);
+
 $tenant_id = current_tenant_id();
 $billing   = new BillingManager($tenant_id);
 $notice    = '';
 
-if ($_SERVER['REQUEST_METHOD'] == 'POST' && $_POST['action'] == 'record_payment') {
+$isPost = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST';
+$action = $field($_POST, 'action');
+
+if ($isPost && $action === 'record_payment') {
     $res = $billing->recordPayment(
-        $_POST['invoice_id'],
-        $_POST['amount'],
-        $_POST['payment_method'],
+        (int) $field($_POST, 'invoice_id'),
+        (float) $field($_POST, 'amount'),
+        $field($_POST, 'payment_method'),
         current_user_id(),
-        isset($_POST['card_number']) ? $_POST['card_number'] : ''
+        $field($_POST, 'card_number')
     );
     if (isset($res['error'])) {
         $notice = 'Payment error: ' . $res['error'];
@@ -27,31 +53,31 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && $_POST['action'] == 'record_payment'
     }
 }
 
-if ($_SERVER['REQUEST_METHOD'] == 'POST' && $_POST['action'] == 'preview_total') {
+if ($isPost && $action === 'preview_total') {
     $calc = calculate_invoice_total(
-        (float)$_POST['discount_percent'],
-        (float)$_POST['subtotal'],
-        (float)$_POST['insurance_coverage']
+        (float) $field($_POST, 'discount_percent'),
+        (float) $field($_POST, 'subtotal'),
+        (float) $field($_POST, 'insurance_coverage')
     );
-    $notice = 'Preview Total Due: $' . number_format($calc['total_due'], 2)
-            . ' (Tax: $' . number_format($calc['tax_amount'], 2) . ')';
+    $notice = 'Preview Total Due: $' . $money($calc['total_due'])
+            . ' (Tax: $' . $money($calc['tax_amount']) . ')';
 }
 
-$status   = isset($_GET['status']) ? $_GET['status'] : null;
-$invoices = $billing->listInvoices($status);
+$status   = $field($_GET, 'status');
+$invoices = $billing->listInvoices($status === '' ? null : $status);
 ?>
 <!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
-    <title>Billing - <?php echo APP_NAME; ?></title>
+    <title>Billing - <?php echo $e(APP_NAME); ?></title>
 </head>
 <body>
-    <h1>Billing &amp; Invoices (Clinic Tenant #<?php echo $tenant_id; ?>)</h1>
+    <h1>Billing &amp; Invoices (Clinic Tenant #<?php echo $e($tenant_id); ?>)</h1>
     <p><a href="index.php">Home</a> | <a href="patients.php">Patients</a> | <a href="appointments.php">Appointments</a> | <a href="reports.php">Reports</a></p>
 
-    <?php if ($notice != ''): ?>
-        <p><strong><?php echo htmlspecialchars($notice); ?></strong></p>
+    <?php if ($notice !== ''): ?>
+        <p><strong><?php echo $e($notice); ?></strong></p>
     <?php endif; ?>
 
     <table border="1" cellpadding="6">
@@ -69,16 +95,16 @@ $invoices = $billing->listInvoices($status);
         </tr>
         <?php foreach ($invoices as $inv): ?>
         <tr>
-            <td><?php echo htmlspecialchars($inv['invoice_no']); ?></td>
-            <td><?php echo htmlspecialchars($inv['mrn']); ?></td>
-            <td><?php echo htmlspecialchars($inv['first_name'] . ' ' . $inv['last_name']); ?></td>
-            <td>$<?php echo number_format($inv['subtotal'], 2); ?></td>
-            <td><?php echo number_format($inv['discount_percent'], 2); ?>%</td>
-            <td>$<?php echo number_format($inv['insurance_coverage'], 2); ?></td>
-            <td>$<?php echo number_format($inv['tax_amount'], 2); ?></td>
-            <td>$<?php echo number_format($inv['total_due'], 2); ?></td>
-            <td>$<?php echo number_format($inv['amount_paid'], 2); ?></td>
-            <td><?php echo htmlspecialchars($inv['status']); ?></td>
+            <td><?php echo $e($inv['invoice_no']); ?></td>
+            <td><?php echo $e($inv['mrn']); ?></td>
+            <td><?php echo $e($inv['first_name'] . ' ' . $inv['last_name']); ?></td>
+            <td>$<?php echo $money($inv['subtotal']); ?></td>
+            <td><?php echo $money($inv['discount_percent']); ?>%</td>
+            <td>$<?php echo $money($inv['insurance_coverage']); ?></td>
+            <td>$<?php echo $money($inv['tax_amount']); ?></td>
+            <td>$<?php echo $money($inv['total_due']); ?></td>
+            <td>$<?php echo $money($inv['amount_paid']); ?></td>
+            <td><?php echo $e($inv['status']); ?></td>
         </tr>
         <?php endforeach; ?>
     </table>
