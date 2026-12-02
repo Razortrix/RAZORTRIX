@@ -295,6 +295,39 @@ final class PatientSearchRegressionTest extends TestCase
     }
 
     // ---------------------------------------------------------------------
+    // createPatient(): successful inserts (rejections: PatientCreateValidationTest)
+    // ---------------------------------------------------------------------
+
+    #[Test]
+    public function createPatientStoresAValidPatientForTheCurrentTenantOnly(): void
+    {
+        $result = $this->manager(self::TENANT_SUNRISE)->createPatient([
+            'mrn' => 'MRN-1005', 'first_name' => 'Test', 'last_name' => 'Created',
+            'dob' => '1985-06-15', 'gender' => ' F ',
+        ]);
+
+        self::assertArrayHasKey('id', $result);
+        $row = $this->manager(self::TENANT_SUNRISE)->getPatientById($result['id']);
+        self::assertNotNull($row);
+        self::assertSame(['1985-06-15', 'F', 'active'], [$row['dob'], $row['gender'], $row['status']]);
+        self::assertNull($this->manager(self::TENANT_HARBOR)->getPatientById($result['id']));
+    }
+
+    #[Test]
+    public function createPatientStoresNullForAnEmptyDobAndDefaultsGender(): void
+    {
+        $result = $this->manager(self::TENANT_SUNRISE)->createPatient([
+            'mrn' => 'MRN-1006', 'first_name' => 'Test', 'last_name' => 'NoDob', 'dob' => '',
+        ]);
+
+        self::assertArrayHasKey('id', $result);
+        $row = $this->manager(self::TENANT_SUNRISE)->getPatientById($result['id']);
+        self::assertNotNull($row);
+        self::assertNull($row['dob']);
+        self::assertSame('O', $row['gender']);
+    }
+
+    // ---------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------
 

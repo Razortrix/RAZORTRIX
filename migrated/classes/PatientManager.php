@@ -25,6 +25,10 @@ declare(strict_types=1);
  *  - BUG 2 (loose comparison): the status filter uses strict string comparison, so
  *    behaviour is identical on PHP 5.6 and 8.x ('' / '0' / omitted = all statuses).
  *
+ * Input validation in createPatient() (new; the legacy code inserted anything):
+ *  - mrn, first_name and last_name are required.
+ *  - dob, when given, must be a real YYYY-MM-DD date between 1900-01-01 and today.
+ *
  * PII / PCI DSS: createPatient() no longer logs the raw request payload
  * (national_id, address, phone, email); only tenant and patient ids are logged.
  */
@@ -42,6 +46,9 @@ class PatientManager
 
     /** Status values that legacy callers / bookmarks use to mean "all statuses". */
     private const array ALL_STATUSES = ['', '0'];
+
+    /** Earliest accepted date of birth (YYYY-MM-DD, compared as a string). */
+    private const string MIN_DOB = '1900-01-01';
 
     private readonly int $tenantId;
 
@@ -162,6 +169,12 @@ class PatientManager
         $insurance  = sanitize_input(self::field($data, 'insurance_provider'));
         $policyNo   = sanitize_input(self::field($data, 'insurance_policy_no'));
 
+        // Required: the columns are NOT NULL and (tenant_id, mrn) is unique; the legacy
+        // code silently inserted '' for a missing MRN or name.
+        if ($mrn === '' || $firstName === '' || $lastName === '') {
+            return ['error' => 'MRN, first name and last name are required'];
+        }
+
         // Validation now runs on the raw input. The legacy code validated the
         // db_escape()d value, so an escaped character could change the outcome.
         if ($email !== '' && !validate_email_legacy($email)) {
@@ -169,6 +182,12 @@ class PatientManager
         }
         if ($phone !== '' && !validate_phone_legacy($phone)) {
             return ['error' => 'Invalid phone format'];
+        }
+
+        // The session sql_mode is non-strict (config/db.php), so MySQL would store an
+        // invalid date as '0000-00-00' without an error. Reject it here instead.
+        if ($dob !== '' && !self::isValidDob($dob)) {
+            return ['error' => 'Invalid date of birth (expected YYYY-MM-DD)'];
         }
 
         // Legacy stored '' (invalid ENUM value, silently accepted in non-strict
@@ -218,6 +237,22 @@ class PatientManager
         ]);
 
         return ['id' => $newId];
+    }
+
+    /**
+     * A real calendar date in YYYY-MM-DD form (what <input type="date"> sends),
+     * not before MIN_DOB and not in the future.
+     */
+    private static function isValidDob(string $dob): bool
+    {
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d', $dob);
+
+        // The round trip rejects overflow dates such as 2020-02-30 (-> 2020-03-01).
+        if ($date === false || $date->format('Y-m-d') !== $dob) {
+            return false;
+        }
+
+        return $dob >= self::MIN_DOB && $date <= new DateTimeImmutable('today');
     }
 
     /**
