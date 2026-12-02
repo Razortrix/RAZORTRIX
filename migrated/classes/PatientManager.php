@@ -14,6 +14,9 @@ declare(strict_types=1);
  *  - mysql_num_rows() / mysql_fetch_assoc() (removed in PHP 7.0) -> db_fetch_one().
  *  - Concatenated, db_escape()d SQL -> PDO prepared statements with bound parameters.
  *  - Undefined array index reads on $data -> null-safe field() helper.
+ *  - Class constants are typed (PHP 8.3 typed class constants; composer.json: php ^8.3).
+ *  - dob / gender are trimmed like every other field, so ' M' or a padded date
+ *    are not rejected or stored with stray whitespace.
  *
  * Ticket MED-101:
  *  - BUG 1 (cross-tenant leak): keyword OR-conditions are grouped in parentheses and
@@ -32,13 +35,13 @@ require_once __DIR__ . '/../includes/helpers.php';
 class PatientManager
 {
     /** Values of patients.gender (ENUM('M','F','O') in schema_php8_tables.sql). */
-    private const GENDERS = ['M', 'F', 'O'];
+    private const array GENDERS = ['M', 'F', 'O'];
 
     /** Default for a missing gender: matches the column default in the schema. */
-    private const DEFAULT_GENDER = 'O';
+    private const string DEFAULT_GENDER = 'O';
 
     /** Status values that legacy callers / bookmarks use to mean "all statuses". */
-    private const ALL_STATUSES = ['', '0'];
+    private const array ALL_STATUSES = ['', '0'];
 
     private readonly int $tenantId;
 
@@ -72,8 +75,9 @@ class PatientManager
      *  - Status '', '0' or omitted (null) means "all statuses" (legacy bookmarks).
      *  - Ordered by last_name, first_name; each row gains a 'full_name' key.
      *
-     * @param string|null     $keyword null is accepted because public/patients.php
-     *                                 passes $_GET['q'] unchecked.
+     * @param string|null     $keyword null is accepted for legacy callers that pass a
+     *                                 raw request value (public/patients.php now
+     *                                 normalises $_GET['q'] to a string itself).
      * @param string|int|null $status  same for $_GET['status']; int 0 = all statuses.
      * @return list<array<string, mixed>>
      */
@@ -149,8 +153,8 @@ class PatientManager
         $mrn        = sanitize_input(self::field($data, 'mrn'));
         $firstName  = sanitize_input(self::field($data, 'first_name'));
         $lastName   = sanitize_input(self::field($data, 'last_name'));
-        $dob        = self::field($data, 'dob');
-        $gender     = self::field($data, 'gender');
+        $dob        = sanitize_input(self::field($data, 'dob'));
+        $gender     = sanitize_input(self::field($data, 'gender'));
         $nationalId = sanitize_input(self::field($data, 'national_id'));
         $phone      = sanitize_input(self::field($data, 'phone'));
         $email      = sanitize_input(self::field($data, 'email'));
