@@ -13,6 +13,10 @@ declare(strict_types=1);
  *  - Loose == comparisons -> strict ===.
  *  - number_format() on DECIMAL strings is a TypeError under strict_types -> (float).
  *  - Every value echoed into HTML goes through $e() (APP_NAME was unescaped).
+ *
+ * Security: the record_payment POST requires a valid CSRF token (csrf_token() /
+ * csrf_verify() in includes/auth.php); a missing or wrong token gets HTTP 403
+ * and nothing is written. preview_total only calculates, so it is not checked.
  */
 
 require_once __DIR__ . '/../includes/auth.php';
@@ -39,17 +43,23 @@ $isPost = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST';
 $action = $field($_POST, 'action');
 
 if ($isPost && $action === 'record_payment') {
-    $res = $billing->recordPayment(
-        (int) $field($_POST, 'invoice_id'),
-        (float) $field($_POST, 'amount'),
-        $field($_POST, 'payment_method'),
-        current_user_id(),
-        $field($_POST, 'card_number')
-    );
-    if (isset($res['error'])) {
-        $notice = 'Payment error: ' . $res['error'];
+    // CSRF: the form posting here must send csrf_token() as the "csrf_token" field.
+    if (!csrf_verify($_POST['csrf_token'] ?? null)) {
+        http_response_code(403);
+        $notice = 'Payment error: Invalid or expired form token. Reload the page and try again.';
     } else {
-        $notice = 'Payment recorded (' . $res['reference_no'] . '). New status: ' . $res['status'];
+        $res = $billing->recordPayment(
+            (int) $field($_POST, 'invoice_id'),
+            (float) $field($_POST, 'amount'),
+            $field($_POST, 'payment_method'),
+            current_user_id(),
+            $field($_POST, 'card_number')
+        );
+        if (isset($res['error'])) {
+            $notice = 'Payment error: ' . $res['error'];
+        } else {
+            $notice = 'Payment recorded (' . $res['reference_no'] . '). New status: ' . $res['status'];
+        }
     }
 }
 
