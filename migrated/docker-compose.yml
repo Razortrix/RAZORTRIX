@@ -59,5 +59,10 @@ services:
       DB_PASS: ${DB_PASS:?set DB_PASS in .env}
       # The PHP 8.3 app must never write to the legacy database.
       DB_NAME: ${DB_NAME_MIGRATED:?set DB_NAME_MIGRATED (PHP 8 database) in .env}
+      # Used by the pre-launch gate (ConnectionFactory / tests/bootstrap.php).
+      DB_NAME_MIGRATED: ${DB_NAME_MIGRATED:?set DB_NAME_MIGRATED (PHP 8 database) in .env}
+    # Pre-launch gate: Apache starts only if tests/tests.php passes
+    # (needs vendor/ installed with dev dependencies: composer install).
+    command: ["sh", "-c", "php tests/tests.php && exec apache2-foreground"]
     volumes:
       - .:/var/www/html

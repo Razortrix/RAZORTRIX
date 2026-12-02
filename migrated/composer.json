@@ -27,7 +27,17 @@
     "scripts": {
         "test": "phpunit",
         "test:unit": "phpunit --testsuite unit",
-        "test:integration": "phpunit --testsuite integration"
+        "test:integration": "phpunit --testsuite integration",
+        "prelaunch": "@php tests/tests.php",
+        "start": [
+            "@prelaunch",
+            "Composer\\Config::disableProcessTimeout",
+            "@php -S 127.0.0.1:8083 -t public"
+        ]
+    },
+    "scripts-descriptions": {
+        "prelaunch": "Pre-launch gate: runtime, DB connection (ConnectionFactory), invoice baseline and patient search regression tests. Exits non-zero on any failure.",
+        "start": "Run the pre-launch gate, then serve public/ on http://127.0.0.1:8083 only if every check passed."
     },
     "config": {
         "sort-packages": true
