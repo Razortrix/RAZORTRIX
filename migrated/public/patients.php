@@ -19,6 +19,9 @@ declare(strict_types=1);
  *    strict_types; nullable columns (dob, phone, insurance_provider are
  *    DEFAULT NULL, and createPatient() stores NULL for an unknown DOB) are
  *    escaped through $e(), which maps null to ''.
+ *
+ * Security: the create_patient POST requires a valid CSRF token (csrf_token() /
+ * csrf_verify() in includes/auth.php); a missing or wrong token gets HTTP 403.
  */
 
 require_once __DIR__ . '/../includes/auth.php';
@@ -36,11 +39,17 @@ $message   = '';
 
 // Handle inline patient creation (mixed controller + validation + view)
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && ($_POST['action'] ?? '') === 'create_patient') {
-    $res = $manager->createPatient($_POST);
-    if (isset($res['error'])) {
-        $message = 'Error: ' . $res['error'];
+    // CSRF: the form posting here must send csrf_token() as the "csrf_token" field.
+    if (!csrf_verify($_POST['csrf_token'] ?? null)) {
+        http_response_code(403);
+        $message = 'Error: Invalid or expired form token. Reload the page and try again.';
     } else {
-        $message = 'Patient created with ID #' . $res['id'];
+        $res = $manager->createPatient($_POST);
+        if (isset($res['error'])) {
+            $message = 'Error: ' . $res['error'];
+        } else {
+            $message = 'Patient created with ID #' . $res['id'];
+        }
     }
 }
 

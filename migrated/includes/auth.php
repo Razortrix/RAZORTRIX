@@ -82,6 +82,9 @@ function authenticate_user(mixed $username, mixed $password): bool
     $_SESSION['full_name'] = (string) $user['full_name'];
     $_SESSION['role']      = (string) $user['role'];
 
+    // New CSRF token per login: a token issued before authentication is not reused.
+    unset($_SESSION['csrf_token']);
+
     // Only last_login is written; password_hash is left untouched.
     db_query(
         'UPDATE users SET last_login = NOW() WHERE id = ? AND tenant_id = ?',
@@ -121,4 +124,34 @@ function current_user_id(): int
 function current_user_role(): string
 {
     return isset($_SESSION['role']) ? (string) $_SESSION['role'] : '';
+}
+
+/**
+ * Per-session CSRF token. Put it in every state-changing form as
+ * <input type="hidden" name="csrf_token" value="...">, then check it with csrf_verify().
+ */
+function csrf_token(): string
+{
+    $token = $_SESSION['csrf_token'] ?? null;
+
+    if (!is_string($token) || strlen($token) !== 64) {
+        $token = bin2hex(random_bytes(32));
+        $_SESSION['csrf_token'] = $token;
+    }
+
+    return $token;
+}
+
+/**
+ * Constant-time check of a submitted CSRF token against the session token.
+ * Accepts the raw request value: missing, array-valued or empty means invalid.
+ */
+function csrf_verify(mixed $submitted): bool
+{
+    $expected = $_SESSION['csrf_token'] ?? null;
+
+    return is_string($expected)
+        && $expected !== ''
+        && is_string($submitted)
+        && hash_equals($expected, $submitted);
 }

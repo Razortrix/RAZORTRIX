@@ -12,6 +12,7 @@
         <testsuite name="unit">
             <file>tests/BaselineInvoiceHelperTest.php</file>
             <file>tests/AuthPasswordHashTest.php</file>
+            <file>tests/CsrfTokenTest.php</file>
         </testsuite>
         <!-- Needs the target DB (DB_NAME_MIGRATED / TEST_DB_NAME); every test rolls back. -->
         <testsuite name="integration">
